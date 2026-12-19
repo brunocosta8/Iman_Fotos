@@ -28,3 +28,24 @@ export async function getRole(albumId: string, userId: string): Promise<string |
   if (error) throw error;
   return data?.role ?? null;
 }
+
+/**
+ * Dos ficheiros indicados (object_key), quais ainda são usados por outras
+ * linhas de media (fotos copiadas para outros álbuns partilham o ficheiro).
+ * `exclude` diz que linhas ignorar: as que vão ser apagadas.
+ */
+export async function keysStillUsed(
+  keys: string[],
+  exclude: { mediaId?: string; albumId?: string },
+): Promise<Set<string>> {
+  const used = new Set<string>();
+  for (let i = 0; i < keys.length; i += 100) {
+    let q = admin.from('media').select('object_key').in('object_key', keys.slice(i, i + 100));
+    if (exclude.mediaId) q = q.neq('id', exclude.mediaId);
+    if (exclude.albumId) q = q.neq('album_id', exclude.albumId);
+    const { data, error } = await q;
+    if (error) throw error;
+    for (const r of data ?? []) used.add(r.object_key);
+  }
+  return used;
+}

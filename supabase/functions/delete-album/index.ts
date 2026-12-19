@@ -1,6 +1,7 @@
-// POST { album_id } → apaga todos os ficheiros do álbum no R2 e depois o álbum. Só o owner.
+// POST { album_id } → apaga o álbum e os ficheiros dele no R2 (menos os que
+// outros álbuns ainda usam, por terem sido copiados). Só o owner.
 import { handler, HttpError, readJson, requireUuid } from '../_shared/http.ts';
-import { admin, getRole, requireUser } from '../_shared/supabase.ts';
+import { admin, getRole, keysStillUsed, requireUser } from '../_shared/supabase.ts';
 import { deleteObjects } from '../_shared/r2.ts';
 
 Deno.serve(handler(async (req) => {
@@ -15,7 +16,11 @@ Deno.serve(handler(async (req) => {
     .eq('album_id', albumId);
   if (error) throw error;
 
-  await deleteObjects((media ?? []).flatMap((m) => [m.object_key, m.thumb_key]));
+  const keys = [...new Set((media ?? []).map((m) => m.object_key))];
+  const used = await keysStillUsed(keys, { albumId });
+  await deleteObjects((media ?? [])
+    .filter((m) => !used.has(m.object_key))
+    .flatMap((m) => [m.object_key, m.thumb_key]));
 
   const { error: delErr } = await admin.from('albums').delete().eq('id', albumId);
   if (delErr) throw delErr;

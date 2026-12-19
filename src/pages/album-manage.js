@@ -53,6 +53,8 @@ export default async function manageAlbum(view, albumId) {
   const album = albumRes.data;
   const media = sortMedia(mediaRes.data, albumRes.data.custom_order);
   let reordering = false;
+  let selecting = false;
+  const selected = new Set();
   let members = membersRes.data;
   let invites = invitesRes.data;
   const role = members.find((m) => m.user_id === uid)?.role;
@@ -236,6 +238,7 @@ export default async function manageAlbum(view, albumId) {
   // ================================================================ média
   function renderMedia() {
     if (reordering) return renderReorder();
+    if (selecting) return renderSelect();
     const photos = media.filter((m) => m.kind === 'photo').length;
     const videos = media.length - photos;
     const summary = [
@@ -248,6 +251,11 @@ export default async function manageAlbum(view, albumId) {
       h('div', { class: 'group__head' },
         h('h2', { class: 'group__title' }, 'Fotos e vídeos'),
         h('div', { class: 'group__head-btns' },
+          media.length > 0 && h('button', {
+            class: 'link-btn',
+            type: 'button',
+            onclick: () => { selecting = true; selected.clear(); renderMedia(); },
+          }, 'Selecionar'),
           isOwner && media.length > 1 && h('button', {
             class: 'link-btn',
             type: 'button',
@@ -262,6 +270,120 @@ export default async function manageAlbum(view, albumId) {
         ? mediaGrid(media, (i) => openViewer(i, false))
         : h('div', { class: 'card' }, emptyState('Ainda não há fotos', 'Adiciona as primeiras fotos e vídeos da viagem.')),
       summary && h('p', { class: 'group__footer' }, summary));
+  }
+
+  /** Modo "Selecionar": escolher fotos para copiar para outro álbum. */
+  function renderSelect() {
+    const grid = mediaGrid(media, (i) => {
+      const id = media[i].id;
+      if (selected.has(id)) selected.delete(id);
+      else selected.add(id);
+      update();
+    });
+    grid.classList.add('grid--selecting');
+    const count = h('h2', { class: 'group__title' });
+    const allBtn = h('button', { class: 'link-btn', type: 'button' });
+    const copyBtn = h('button', { class: 'btn btn--primary btn--block', type: 'button' }, icon('copy', 18), 'Copiar para outro álbum…');
+
+    function update() {
+      count.textContent = selected.size ? `${plural(selected.size, 'selecionada', 'selecionadas')}` : 'Toca nas fotos';
+      allBtn.textContent = selected.size === media.length ? 'Limpar' : 'Todas';
+      copyBtn.disabled = selected.size === 0;
+      for (const tile of grid.children) tile.classList.toggle('is-selected', selected.has(tile.dataset.id));
+    }
+
+    allBtn.addEventListener('click', () => {
+      if (selected.size === media.length) selected.clear();
+      else media.forEach((m) => selected.add(m.id));
+      update();
+    });
+    copyBtn.addEventListener('click', () => chooseTargetAlbum([...selected]));
+
+    mediaSlot.replaceChildren(
+      h('div', { class: 'group__head' },
+        count,
+        h('div', { class: 'group__head-btns' },
+          allBtn,
+          h('button', { class: 'link-btn', type: 'button', onclick: () => { selecting = false; renderMedia(); } }, 'Cancelar'))),
+      grid,
+      h('div', { class: 'select-bar' }, copyBtn),
+      h('p', { class: 'group__footer' }, 'As cópias não ocupam espaço extra. Apagar uma foto num álbum não a apaga no outro.'));
+    update();
+  }
+
+  /** Lista os outros álbuns do utilizador para escolher o destino da cópia. */
+  async function chooseTargetAlbum(ids) {
+    if (!(await serverHandlesCopies())) return;
+    const { data, error } = await supabase
+      .from('albums')
+      .select('id, name, start_date, end_date, cover:media!albums_cover_media_id_fkey(thumb_key, object_key), album_members!inner(user_id)')
+      .eq('album_members.user_id', uid)
+      .neq('id', album.id)
+      .order('start_date', { ascending: false, nullsFirst: false });
+    if (error) {
+      toast(errorMessage(error), { type: 'error' });
+      return;
+    }
+    if (!data.length) {
+      toast('Ainda não tens outro álbum. Cria um ou usa «Duplicar álbum».', { type: 'error', ms: 5000 });
+      return;
+    }
+
+    const sheet = h('div', { class: 'sheet-modal', role: 'dialog', 'aria-modal': 'true' });
+    const closeSheet = () => sheet.remove();
+    sheet.addEventListener('click', (e) => { if (e.target === sheet) closeSheet(); });
+    sheet.append(h('div', { class: 'sheet-modal__panel' },
+      h('div', { class: 'sheet-modal__head' },
+        h('strong', {}, `Copiar ${plural(ids.length, 'foto', 'fotos')} para…`),
+        h('button', { class: 'link-btn', type: 'button', onclick: closeSheet }, 'Cancelar')),
+      h('ul', { class: 'card list sheet-modal__list' },
+        data.map((a) => {
+          const cover = a.cover?.thumb_key || a.cover?.object_key;
+          return h('li', {}, h('button', {
+            class: 'row-btn album-pick',
+            type: 'button',
+            onclick: async (e) => {
+              e.currentTarget.disabled = true;
+              const { data: n, error: err } = await supabase.rpc('copy_media', { p_media_ids: ids, p_target_album: a.id });
+              closeSheet();
+              if (err) {
+                toast(needsDbUpdate(err) ? 'Falta atualizar a base de dados para poder copiar (ver instruções).' : errorMessage(err), { type: 'error', ms: 6000 });
+                return;
+              }
+              const skipped = ids.length - n;
+              toast(`${plural(n, 'foto copiada', 'fotos copiadas')} para «${a.name}»${skipped ? ` (${skipped} já lá estavam)` : ''}`, { type: 'success', ms: 4500 });
+              selecting = false;
+              renderMedia();
+            },
+          },
+          cover ? h('img', { class: 'album-pick__img', src: mediaUrl(cover), alt: '' }) : h('span', { class: 'album-pick__img album-pick__img--empty' }, a.name.slice(0, 1).toUpperCase()),
+          h('span', { class: 'album-pick__text' },
+            h('span', { class: 'album-pick__name' }, a.name),
+            h('span', { class: 'album-pick__sub' }, formatDateRange(a.start_date, a.end_date)))));
+        }))));
+    document.body.append(sheet);
+  }
+
+  /** As funções do servidor já sabem que uma foto pode estar em vários álbuns? */
+  async function serverHandlesCopies() {
+    try {
+      const r = await callFn('delete-media', { ping: true });
+      if (r?.shared_files) return true;
+    } catch { /* versão antiga responde com erro */ }
+    toast('Falta atualizar as funções do servidor antes de copiar fotos (ver instruções).', { type: 'error', ms: 6000 });
+    return false;
+  }
+
+  async function duplicateAlbum() {
+    if (!(await serverHandlesCopies())) return;
+    if (!confirm(`Criar uma cópia de «${album.name}» com todas as fotos? Depois podes mudar o nome, as datas e apagar o que não quiseres.`)) return;
+    const { data: newId, error } = await supabase.rpc('duplicate_album', { p_album_id: album.id });
+    if (error) {
+      toast(needsDbUpdate(error) ? 'Falta atualizar a base de dados para poder duplicar (ver instruções).' : errorMessage(error), { type: 'error', ms: 6000 });
+      return;
+    }
+    toast('Álbum duplicado. Já podes editá-lo.', { type: 'success' });
+    navigate(`album/${newId}`);
   }
 
   /** Modo "Ordenar": arrastar as fotos para mudar a ordem do álbum e do slideshow. */
@@ -342,6 +464,22 @@ export default async function manageAlbum(view, albumId) {
       autoplay,
       title: album.name,
       actions: (item, api) => [
+        (isOwner || item.uploaded_by === uid) && {
+          label: 'Enquadrar',
+          icon: 'edit',
+          onClick: () => api.editFraming(item, async (f) => {
+            const { error } = await supabase.rpc('set_media_framing', {
+              p_media_id: item.id, p_fit: f.fit, p_focus_x: f.focus_x, p_focus_y: f.focus_y,
+            });
+            if (error) {
+              toast(needsDbUpdate(error)
+                ? 'Falta atualizar a base de dados para poder enquadrar (ver instruções).'
+                : errorMessage(error), { type: 'error', ms: 6000 });
+              throw error;
+            }
+            toast('Enquadramento guardado', { type: 'success' });
+          }),
+        },
         isOwner && item.kind === 'photo' && item.id !== album.cover_media_id && {
           label: 'Usar como capa',
           icon: 'star',
@@ -569,14 +707,18 @@ export default async function manageAlbum(view, albumId) {
 
   // ================================================================ zona de perigo
   function renderDanger() {
+    const duplicateRow = h('li', {},
+      h('button', { class: 'row-btn', type: 'button', onclick: duplicateAlbum }, icon('copy', 18), 'Duplicar álbum'));
     if (!isOwner) {
       dangerSlot.replaceChildren(
-        h('div', { class: 'card list' },
-          h('button', { class: 'row-btn row-btn--danger', type: 'button', onclick: leaveAlbum }, icon('logout', 18), 'Sair do álbum')));
+        h('ul', { class: 'card list' },
+          duplicateRow,
+          h('li', {}, h('button', { class: 'row-btn row-btn--danger', type: 'button', onclick: leaveAlbum }, icon('logout', 18), 'Sair do álbum'))));
       return;
     }
     dangerSlot.replaceChildren(
       h('ul', { class: 'card list' },
+        duplicateRow,
         h('li', {}, h('button', { class: 'row-btn', type: 'button', onclick: regenerateLink }, icon('refresh', 18), 'Gerar novo link público')),
         h('li', {}, h('button', { class: 'row-btn row-btn--danger', type: 'button', onclick: deleteAlbum }, icon('trash', 18), 'Apagar álbum'))),
       h('p', { class: 'group__footer' }, 'Gera um novo link só se este tiver sido partilhado com quem não devia: os ímanes antigos deixam de funcionar até serem regravados.'));
@@ -622,6 +764,11 @@ export default async function manageAlbum(view, albumId) {
     toast('Álbum apagado');
     navigate('', { replace: true });
   }
+}
+
+/** Erro de "função/coluna não existe": a migração do SQL ainda não foi corrida. */
+function needsDbUpdate(error) {
+  return error?.code === 'PGRST202' || error?.code === '42883' || /function .* does not exist|Could not find the function/i.test(error?.message || '');
 }
 
 function activeInvites(albumId) {

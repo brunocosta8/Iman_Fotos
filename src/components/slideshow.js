@@ -84,6 +84,7 @@ export function openSlideshow(items, start = 0, { autoplay = false, title = '', 
   addEventListener('popstate', onPop);
 
   const onKey = (e) => {
+    if (editing) return;
     if (e.key === 'Escape') close();
     else if (e.key === 'ArrowLeft') go(-1);
     else if (e.key === 'ArrowRight') go(1);
@@ -103,10 +104,11 @@ export function openSlideshow(items, start = 0, { autoplay = false, title = '', 
   let pointerDown = false;
   let held = false;
   let holdTimer = null;
+  let editing = false; // a enquadrar uma foto: os gestos normais ficam desligados
 
   el.addEventListener('contextmenu', (e) => e.preventDefault());
   el.addEventListener('pointerdown', (e) => {
-    if (e.target.closest('button')) return;
+    if (editing || e.target.closest('button')) return;
     pointerDown = true;
     held = false;
     sx = e.clientX;
@@ -119,7 +121,7 @@ export function openSlideshow(items, start = 0, { autoplay = false, title = '', 
     }, HOLD_MS);
   });
   el.addEventListener('pointerup', (e) => {
-    if (!pointerDown) return;
+    if (editing || !pointerDown) return;
     pointerDown = false;
     clearTimeout(holdTimer);
     const dx = e.clientX - sx;
@@ -217,6 +219,7 @@ export function openSlideshow(items, start = 0, { autoplay = false, title = '', 
       node.draggable = false;
       if (item.thumb_key) node.style.backgroundImage = `url("${mediaUrl(item.thumb_key)}")`;
       setTimeout(reveal, 600);
+      node._item = item;
       setFit(node, item.width, item.height);
       const ready = () => {
         setFit(node, node.naturalWidth, node.naturalHeight);
@@ -236,6 +239,7 @@ export function openSlideshow(items, start = 0, { autoplay = false, title = '', 
         preload: 'auto',
       });
       node.muted = muted;
+      node._item = item;
       setFit(node, item.width, item.height);
       node.addEventListener('loadedmetadata', () => setFit(node, node.videoWidth, node.videoHeight), { once: true });
       node.addEventListener('ended', () => go(1));
@@ -261,6 +265,13 @@ export function openSlideshow(items, start = 0, { autoplay = false, title = '', 
    * mostra a foto inteira, com a versão desfocada a preencher o resto.
    */
   function setFit(node, w, h) {
+    const item = node._item;
+    if (item) node.style.objectPosition = `${item.focus_x ?? 50}% ${item.focus_y ?? 50}%`;
+    // Formato escolhido à mão para esta foto
+    if (item?.fit === 'cover' || item?.fit === 'contain') {
+      node.classList.toggle('is-contain', item.fit === 'contain');
+      return;
+    }
     if (!w || !h) return;
     const landscapePhoto = w > h * 1.05;
     const landscapeScreen = innerWidth > innerHeight;
@@ -327,7 +338,105 @@ export function openSlideshow(items, start = 0, { autoplay = false, title = '', 
       show(index >= items.length ? 0 : index);
     },
     refreshActions: () => renderActions(),
+    /** Abre o editor de enquadramento da foto atual; `save` grava no servidor. */
+    editFraming: (item, save) => editFraming(item, save),
   };
+
+  // ------------------------------------------------------------ enquadrar
+  const editBar = h('div', { class: 'st__edit', hidden: true });
+  el.append(editBar);
+  const clamp = (v) => Math.max(0, Math.min(100, v));
+
+  function editFraming(item, save) {
+    const node = stage.lastElementChild;
+    if (!node || node._item !== item) return;
+    editing = true;
+    setPaused(true);
+    el.classList.add('is-editing');
+
+    const before = { fit: item.fit ?? null, focus_x: item.focus_x ?? null, focus_y: item.focus_y ?? null };
+    let fit = node.classList.contains('is-contain') ? 'contain' : 'cover';
+    let fx = item.focus_x ?? 50;
+    let fy = item.focus_y ?? 50;
+    const dims = () => [node.naturalWidth || node.videoWidth, node.naturalHeight || node.videoHeight];
+
+    const coverBtn = h('button', { class: 'st__seg-btn', type: 'button', onclick: () => { fit = 'cover'; apply(); } }, 'Ecrã inteiro');
+    const containBtn = h('button', { class: 'st__seg-btn', type: 'button', onclick: () => { fit = 'contain'; apply(); } }, 'Foto inteira');
+    const hint = h('p', { class: 'st__edit-hint' });
+    const cancelBtn = h('button', { class: 'st__edit-btn', type: 'button' }, 'Cancelar');
+    const saveBtn = h('button', { class: 'st__edit-btn st__edit-btn--primary', type: 'button' }, 'Guardar');
+
+    function apply() {
+      item.fit = fit;
+      item.focus_x = fx;
+      item.focus_y = fy;
+      setFit(node, ...dims());
+      coverBtn.classList.toggle('is-on', fit === 'cover');
+      containBtn.classList.toggle('is-on', fit === 'contain');
+      hint.replaceChildren(fit === 'cover'
+        ? 'Arrasta a foto com o dedo para escolher o que aparece.'
+        : 'A foto aparece inteira, com fundo desfocado.');
+    }
+
+    // Arrastar a foto (só faz sentido em "Ecrã inteiro", onde a foto é cortada)
+    let drag = null;
+    const onDown = (e) => {
+      if (fit !== 'cover' || e.target.closest('button')) return;
+      drag = { x: e.clientX, y: e.clientY, fx, fy };
+    };
+    const onMove = (e) => {
+      if (!drag) return;
+      const [w, h] = dims();
+      if (!w || !h) return;
+      const W = el.clientWidth;
+      const H = el.clientHeight;
+      const scale = Math.max(W / w, H / h);
+      const overflowX = w * scale - W;
+      const overflowY = h * scale - H;
+      if (overflowX > 1) fx = clamp(drag.fx - ((e.clientX - drag.x) / overflowX) * 100);
+      if (overflowY > 1) fy = clamp(drag.fy - ((e.clientY - drag.y) / overflowY) * 100);
+      apply();
+    };
+    const onUp = () => { drag = null; };
+    el.addEventListener('pointerdown', onDown);
+    el.addEventListener('pointermove', onMove);
+    addEventListener('pointerup', onUp);
+    addEventListener('pointercancel', onUp);
+
+    function finish() {
+      el.removeEventListener('pointerdown', onDown);
+      el.removeEventListener('pointermove', onMove);
+      removeEventListener('pointerup', onUp);
+      removeEventListener('pointercancel', onUp);
+      editing = false;
+      el.classList.remove('is-editing');
+      editBar.hidden = true;
+      if (!closed) setPaused(false);
+      renderActions();
+    }
+
+    cancelBtn.addEventListener('click', () => {
+      Object.assign(item, before);
+      setFit(node, ...dims());
+      finish();
+    });
+    saveBtn.addEventListener('click', async () => {
+      saveBtn.disabled = true;
+      try {
+        await save({ fit, focus_x: Math.round(fx * 10) / 10, focus_y: Math.round(fy * 10) / 10 });
+        finish();
+      } catch {
+        saveBtn.disabled = false; // o erro já foi mostrado; pode tentar outra vez
+      }
+    });
+
+    editBar.replaceChildren(
+      h('div', { class: 'st__seg-group' }, coverBtn, containBtn),
+      hint,
+      h('div', { class: 'st__edit-btns' }, cancelBtn, saveBtn));
+    editBar.hidden = false;
+    apply();
+  }
 
   function renderActions() {
     const list = actions ? actions(current(), api).filter(Boolean) : [];
