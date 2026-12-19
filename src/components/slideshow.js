@@ -22,6 +22,9 @@ export function openSlideshow(items, start = 0, { autoplay = false, title = '', 
   if (!items.length) return null;
 
   let index = start;
+  // Aberto pelo botão "Slideshow": avança sozinho. Aberto da grelha: fica
+  // parado na foto até se tocar ao lado ou deslizar.
+  const autoAdvance = autoplay;
   let paused = false;
   let closed = false;
   let muted = false;
@@ -160,9 +163,11 @@ export function openSlideshow(items, start = 0, { autoplay = false, title = '', 
 
   function tick(ts) {
     if (closed) return;
-    if (!paused) {
+    if (!paused && !editing) {
       if (current().kind === 'photo') {
-        if (photoReady) {
+        if (photoReady && !autoAdvance) {
+          setFill(1);
+        } else if (photoReady) {
           if (lastTs) elapsed += ts - lastTs;
           lastTs = ts;
           const p = elapsed / SLIDESHOW_PHOTO_MS;
@@ -242,8 +247,8 @@ export function openSlideshow(items, start = 0, { autoplay = false, title = '', 
       node._item = item;
       setFit(node, item.width, item.height);
       node.addEventListener('loadedmetadata', () => setFit(node, node.videoWidth, node.videoHeight), { once: true });
-      node.addEventListener('ended', () => go(1));
-      node.addEventListener('error', () => setTimeout(() => { if (current() === item) go(1); }, 1500));
+      node.addEventListener('ended', () => { if (autoAdvance) go(1); });
+      node.addEventListener('error', () => setTimeout(() => { if (autoAdvance && current() === item) go(1); }, 1500));
       node.addEventListener('loadeddata', reveal, { once: true });
       setTimeout(reveal, 600); // mostra pelo menos o poster se o vídeo demorar
       muteBtn.hidden = false;
@@ -259,23 +264,69 @@ export function openSlideshow(items, start = 0, { autoplay = false, title = '', 
     rafId = requestAnimationFrame(tick);
   }
 
+  // ------------------------------------------------------------ formato
+  // zoom: 0 = foto inteira, 1 = ecrã inteiro, até 1,5 = mais aproximada.
+  // null = automático (ecrã inteiro se a foto tiver a orientação do ecrã).
+  const MAX_ZOOM = 1.5;
+  function zoomOf(item) {
+    if (item?.zoom != null) return item.zoom;
+    if (item?.fit === 'cover') return 1;
+    if (item?.fit === 'contain') return 0;
+    return null;
+  }
+  function scales(w, h) {
+    const W = el.clientWidth || innerWidth;
+    const H = el.clientHeight || innerHeight;
+    return { W, H, contain: Math.min(W / w, H / h), cover: Math.max(W / w, H / h) };
+  }
+  function scaleFor(z, w, h) {
+    const s = scales(w, h);
+    return z <= 1 ? s.contain + (s.cover - s.contain) * z : s.cover * z;
+  }
+  function zoomFor(scale, w, h) {
+    const s = scales(w, h);
+    const z = scale <= s.cover
+      ? (s.cover - s.contain < 0.0001 ? 1 : (scale - s.contain) / (s.cover - s.contain))
+      : scale / s.cover;
+    return Math.max(0, Math.min(MAX_ZOOM, z));
+  }
+  const mediaDims = (node) => [
+    node.naturalWidth || node.videoWidth || node._item?.width,
+    node.naturalHeight || node.videoHeight || node._item?.height,
+  ];
+
   /**
-   * Foto com a mesma orientação do ecrã → ecrã inteiro (como no Instagram).
-   * Orientação diferente (ex.: foto horizontal com o telemóvel ao alto) →
-   * mostra a foto inteira, com a versão desfocada a preencher o resto.
+   * Automático: foto com a mesma orientação do ecrã → ecrã inteiro (como no
+   * Instagram); orientação diferente → foto inteira com fundo desfocado.
+   * Com enquadramento escolhido: tamanho e posição exatos.
    */
   function setFit(node, w, h) {
     const item = node._item;
-    if (item) node.style.objectPosition = `${item.focus_x ?? 50}% ${item.focus_y ?? 50}%`;
-    // Formato escolhido à mão para esta foto
-    if (item?.fit === 'cover' || item?.fit === 'contain') {
-      node.classList.toggle('is-contain', item.fit === 'contain');
+    [w, h] = [w || mediaDims(node)[0], h || mediaDims(node)[1]];
+    const z = zoomOf(item);
+    if (z == null || !w || !h) {
+      node.classList.remove('is-manual', 'is-small');
+      for (const k of ['width', 'height', 'left', 'top']) node.style[k] = '';
+      node.style.objectPosition = `${item?.focus_x ?? 50}% ${item?.focus_y ?? 50}%`;
+      if (!w || !h) return;
+      const landscapePhoto = w > h * 1.05;
+      const landscapeScreen = innerWidth > innerHeight;
+      node.classList.toggle('is-contain', landscapePhoto !== landscapeScreen && Math.abs(w - h) > Math.min(w, h) * 0.05);
       return;
     }
-    if (!w || !h) return;
-    const landscapePhoto = w > h * 1.05;
-    const landscapeScreen = innerWidth > innerHeight;
-    node.classList.toggle('is-contain', landscapePhoto !== landscapeScreen && Math.abs(w - h) > Math.min(w, h) * 0.05);
+    const { W, H } = scales(w, h);
+    const scale = scaleFor(z, w, h);
+    const rw = w * scale;
+    const rh = h * scale;
+    const fx = (item.focus_x ?? 50) / 100;
+    const fy = (item.focus_y ?? 50) / 100;
+    node.classList.remove('is-contain');
+    node.classList.add('is-manual');
+    node.classList.toggle('is-small', rw < W - 1 || rh < H - 1);
+    node.style.width = `${rw}px`;
+    node.style.height = `${rh}px`;
+    node.style.left = `${(W - rw) * fx}px`;
+    node.style.top = `${(H - rh) * fy}px`;
   }
 
   const onResize = () => {
@@ -354,50 +405,74 @@ export function openSlideshow(items, start = 0, { autoplay = false, title = '', 
     setPaused(true);
     el.classList.add('is-editing');
 
-    const before = { fit: item.fit ?? null, focus_x: item.focus_x ?? null, focus_y: item.focus_y ?? null };
-    let fit = node.classList.contains('is-contain') ? 'contain' : 'cover';
+    const before = { fit: item.fit ?? null, zoom: item.zoom ?? null, focus_x: item.focus_x ?? null, focus_y: item.focus_y ?? null };
+    let z = zoomOf(item) ?? (node.classList.contains('is-contain') ? 0 : 1);
     let fx = item.focus_x ?? 50;
     let fy = item.focus_y ?? 50;
-    const dims = () => [node.naturalWidth || node.videoWidth, node.naturalHeight || node.videoHeight];
+    const round = (v, d = 1) => Math.round(v * 10 ** d) / 10 ** d;
 
-    const coverBtn = h('button', { class: 'st__seg-btn', type: 'button', onclick: () => { fit = 'cover'; apply(); } }, 'Ecrã inteiro');
-    const containBtn = h('button', { class: 'st__seg-btn', type: 'button', onclick: () => { fit = 'contain'; apply(); } }, 'Foto inteira');
-    const hint = h('p', { class: 'st__edit-hint' });
+    const containBtn = h('button', { class: 'st__seg-btn', type: 'button', onclick: () => { z = 0; fx = 50; fy = 50; apply(); } }, 'Foto inteira');
+    const coverBtn = h('button', { class: 'st__seg-btn', type: 'button', onclick: () => { z = 1; apply(); } }, 'Ecrã inteiro');
+    const slider = h('input', { class: 'st__zoom', type: 'range', min: '0', max: String(MAX_ZOOM * 100), step: '1', 'aria-label': 'Tamanho da foto' });
+    slider.addEventListener('input', () => { z = Number(slider.value) / 100; apply(); });
+    const hint = h('p', { class: 'st__edit-hint' }, 'Arrasta para mover. Usa a barra ou dois dedos para mudar o tamanho.');
     const cancelBtn = h('button', { class: 'st__edit-btn', type: 'button' }, 'Cancelar');
     const saveBtn = h('button', { class: 'st__edit-btn st__edit-btn--primary', type: 'button' }, 'Guardar');
 
     function apply() {
-      item.fit = fit;
+      z = Math.max(0, Math.min(MAX_ZOOM, z));
+      item.zoom = z;
+      item.fit = z === 0 ? 'contain' : 'cover';
       item.focus_x = fx;
       item.focus_y = fy;
-      setFit(node, ...dims());
-      coverBtn.classList.toggle('is-on', fit === 'cover');
-      containBtn.classList.toggle('is-on', fit === 'contain');
-      hint.replaceChildren(fit === 'cover'
-        ? 'Arrasta a foto com o dedo para escolher o que aparece.'
-        : 'A foto aparece inteira, com fundo desfocado.');
+      setFit(node);
+      slider.value = String(Math.round(z * 100));
+      containBtn.classList.toggle('is-on', z === 0);
+      coverBtn.classList.toggle('is-on', z === 1);
     }
 
-    // Arrastar a foto (só faz sentido em "Ecrã inteiro", onde a foto é cortada)
-    let drag = null;
+    // Arrastar (1 dedo) e mudar o tamanho com 2 dedos
+    const pointers = new Map();
+    let gesture = null;
+    const start = () => {
+      const pts = [...pointers.values()];
+      const [w, h] = mediaDims(node);
+      if (pts.length >= 2) {
+        gesture = { pinch: true, dist: Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y), scale: scaleFor(z, w, h) };
+      } else if (pts.length === 1) {
+        gesture = { pinch: false, x: pts[0].x, y: pts[0].y, fx, fy };
+      } else {
+        gesture = null;
+      }
+    };
     const onDown = (e) => {
-      if (fit !== 'cover' || e.target.closest('button')) return;
-      drag = { x: e.clientX, y: e.clientY, fx, fy };
+      if (e.target.closest('button, input')) return;
+      pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      start();
     };
     const onMove = (e) => {
-      if (!drag) return;
-      const [w, h] = dims();
+      if (!pointers.has(e.pointerId) || !gesture) return;
+      pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      const [w, h] = mediaDims(node);
       if (!w || !h) return;
-      const W = el.clientWidth;
-      const H = el.clientHeight;
-      const scale = Math.max(W / w, H / h);
-      const overflowX = w * scale - W;
-      const overflowY = h * scale - H;
-      if (overflowX > 1) fx = clamp(drag.fx - ((e.clientX - drag.x) / overflowX) * 100);
-      if (overflowY > 1) fy = clamp(drag.fy - ((e.clientY - drag.y) / overflowY) * 100);
+      const pts = [...pointers.values()];
+      if (gesture.pinch && pts.length >= 2) {
+        const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+        z = zoomFor(gesture.scale * (dist / gesture.dist), w, h);
+      } else if (!gesture.pinch) {
+        const { W, H } = scales(w, h);
+        const scale = scaleFor(z, w, h);
+        const dw = W - w * scale;
+        const dh = H - h * scale;
+        if (Math.abs(dw) > 1) fx = clamp(gesture.fx + ((e.clientX - gesture.x) / dw) * 100);
+        if (Math.abs(dh) > 1) fy = clamp(gesture.fy + ((e.clientY - gesture.y) / dh) * 100);
+      }
       apply();
     };
-    const onUp = () => { drag = null; };
+    const onUp = (e) => {
+      pointers.delete(e.pointerId);
+      start();
+    };
     el.addEventListener('pointerdown', onDown);
     el.addEventListener('pointermove', onMove);
     addEventListener('pointerup', onUp);
@@ -417,13 +492,13 @@ export function openSlideshow(items, start = 0, { autoplay = false, title = '', 
 
     cancelBtn.addEventListener('click', () => {
       Object.assign(item, before);
-      setFit(node, ...dims());
+      setFit(node);
       finish();
     });
     saveBtn.addEventListener('click', async () => {
       saveBtn.disabled = true;
       try {
-        await save({ fit, focus_x: Math.round(fx * 10) / 10, focus_y: Math.round(fy * 10) / 10 });
+        await save({ fit: z === 0 ? 'contain' : 'cover', zoom: round(z, 3), focus_x: round(fx), focus_y: round(fy) });
         finish();
       } catch {
         saveBtn.disabled = false; // o erro já foi mostrado; pode tentar outra vez
@@ -431,12 +506,14 @@ export function openSlideshow(items, start = 0, { autoplay = false, title = '', 
     });
 
     editBar.replaceChildren(
-      h('div', { class: 'st__seg-group' }, coverBtn, containBtn),
+      h('div', { class: 'st__seg-group' }, containBtn, coverBtn),
+      h('label', { class: 'st__zoom-row' }, h('span', {}, 'Tamanho'), slider),
       hint,
       h('div', { class: 'st__edit-btns' }, cancelBtn, saveBtn));
     editBar.hidden = false;
     apply();
   }
+
 
   function renderActions() {
     const list = actions ? actions(current(), api).filter(Boolean) : [];
@@ -453,7 +530,7 @@ export function openSlideshow(items, start = 0, { autoplay = false, title = '', 
             await a.onClick(current());
           } finally {
             btn.disabled = false;
-            if (!closed) setPaused(false);
+            if (!closed && !editing) setPaused(false);
           }
         },
       }, a.icon && icon(a.icon, 18), a.label)));

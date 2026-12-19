@@ -468,9 +468,16 @@ export default async function manageAlbum(view, albumId) {
           label: 'Enquadrar',
           icon: 'edit',
           onClick: () => api.editFraming(item, async (f) => {
-            const { error } = await supabase.rpc('set_media_framing', {
-              p_media_id: item.id, p_fit: f.fit, p_focus_x: f.focus_x, p_focus_y: f.focus_y,
+            let { error } = await supabase.rpc('set_media_framing', {
+              p_media_id: item.id, p_fit: f.fit, p_focus_x: f.focus_x, p_focus_y: f.focus_y, p_zoom: f.zoom,
             });
+            if (error && needsDbUpdate(error)) {
+              // Base de dados ainda sem "tamanho": grava pelo menos o formato e a posição
+              ({ error } = await supabase.rpc('set_media_framing', {
+                p_media_id: item.id, p_fit: f.fit, p_focus_x: f.focus_x, p_focus_y: f.focus_y,
+              }));
+              if (!error) toast('Falta atualizar a base de dados para guardar o tamanho (ver instruções).', { type: 'error', ms: 6000 });
+            }
             if (error) {
               toast(needsDbUpdate(error)
                 ? 'Falta atualizar a base de dados para poder enquadrar (ver instruções).'

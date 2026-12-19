@@ -1613,6 +1613,19 @@ code {
 
 .st__action--danger { color: #ffb4a8; }
 
+/* enquadramento escolhido à mão: tamanho e posição exatos */
+.st__media.is-manual {
+  inset: auto;
+  object-fit: fill;
+  max-width: none;
+  max-height: none;
+}
+
+.st__media.is-manual.is-small {
+  background-image: none !important;
+  filter: drop-shadow(0 10px 30px rgb(0 0 0 / 35%));
+}
+
 /* editor de enquadramento */
 .st.is-editing .st__top,
 .st.is-editing .st__actions,
@@ -1658,6 +1671,17 @@ code {
 }
 
 .st__seg-btn.is-on { background: #fff; color: #1f1a17; }
+
+.st__zoom-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 0 4px;
+  font-size: 0.875rem;
+  font-weight: 600;
+}
+
+.st__zoom { flex: 1; accent-color: var(--accent); }
 
 .st__edit-hint {
   margin: 0;
